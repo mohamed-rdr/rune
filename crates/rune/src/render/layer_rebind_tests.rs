@@ -95,3 +95,46 @@ fn a_texture_switch_binds_no_parked_target_until_one_returns() {
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &quad[..3], (64, 64));
     assert_eq!(renderer.layers.binds, binds + 1, "a steady frame binds nothing");
 }
+
+/// A layer target binds only the image pages its own instances draw: a turned group over one
+/// image (a rotated map label works the same way) doesn't bind the page of another image beside
+/// it, and still draws its own.
+///
+/// differs from dev: every target bound every image and glyph page whenever any page changed.
+#[test]
+fn a_layer_binds_only_the_image_pages_it_draws() {
+    use crate::pixels::Pixels;
+    use crate::render::{OFFSCREEN_FORMAT, Offscreen};
+    use crate::{Cx, El, Env, Runtime, el};
+    type State = [Pixels; 2];
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        el().size(16.0, 8.0)
+            .child(el().size(8.0, 8.0).pin(Some(0.0), Some(0.0), None, None).pixels(&s[0]))
+            .child(el().size(8.0, 8.0).pin(Some(8.0), Some(0.0), None, None).rotate(std::f32::consts::PI).child(el().size(8.0, 8.0).pixels(&s[1])))
+    }
+    // Each image larger than an atlas page shares, so each gets a page of its own.
+    let pixels = [Pixels::new(), Pixels::new()];
+    pixels[0].set(1024, 1024, [255, 0, 0, 255].repeat(1024 * 1024));
+    pixels[1].set(1024, 1024, [0, 0, 255, 255].repeat(1024 * 1024));
+    let mut rt = Runtime::new(pixels, view, (16.0, 8.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(rt.images.pages.len(), 2, "one page per image");
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (16, 8));
+    let target = renderer.layers.targets.iter().flatten().next().expect("the turned group has a target");
+    let bound: Vec<bool> = target.images.iter().map(Option::is_some).collect();
+    assert_eq!(bound.iter().filter(|b| **b).count(), 1, "the group binds one image page: {bound:?}");
+    assert!(target.glyphs.iter().all(Option::is_none), "and no glyph page, having no text");
+
+    let out_target = Offscreen::new(&gpu.device, 16, 8);
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut encoder, &out_target.view, [0.0, 0.0, 0.0, 1.0]);
+    out_target.copy(&mut encoder);
+    renderer.submit(&gpu.queue, encoder);
+    let out = out_target.read(&gpu.device);
+    let at = |x: usize, y: usize| [out[(y * 16 + x) * 4], out[(y * 16 + x) * 4 + 1], out[(y * 16 + x) * 4 + 2]];
+    assert_eq!(at(3, 3), [255, 0, 0], "the plain image draws");
+    assert_eq!(at(12, 3), [0, 0, 255], "the turned group's image draws through its target");
+}

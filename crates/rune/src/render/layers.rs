@@ -239,8 +239,12 @@ pub(super) struct Target {
     quad: wgpu::Buffer,
     composite: wgpu::BindGroup,
     pub base: wgpu::BindGroup,
+    /// Bind groups for the image and glyph pages this target's instances draw, by page index;
+    /// pages it doesn't draw stay `None` (see `refresh_layer_bindings`).
     pub images: Vec<Option<wgpu::BindGroup>>,
-    pub glyphs: Vec<wgpu::BindGroup>,
+    pub glyphs: Vec<Option<wgpu::BindGroup>>,
+    /// The image and glyph pages this target's own instances draw, set as layers are planned.
+    pages: Vec<BatchBind>,
     image_generation: u64,
     blur: Option<layer_blur::Scratch>,
     shader: Option<element_shader::Scratch>,
@@ -676,6 +680,13 @@ impl Renderer {
                 && self.layers.targets.get(i).is_some_and(Option::is_some)
         });
         self.layers.cache_render_pending.store(pending_cache, std::sync::atomic::Ordering::Relaxed);
+        for (slot, l) in self.layers.targets.iter_mut().zip(&self.layers.plan) {
+            let Some(t) = slot else { continue };
+            t.pages.clear();
+            for page in instances.get(l.begin as usize..l.end as usize).unwrap_or_default().iter().filter_map(page_drawn) {
+                if !t.pages.contains(&page) { t.pages.push(page); }
+            }
+        }
         self.refresh_layer_bindings(device);
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
     }
@@ -734,7 +745,7 @@ impl Renderer {
         self.layers.allocations += 1;
         Target { texture, view, projection,
             identity: self.layers.allocations, composite_parent: None,
-            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), image_generation: u64::MAX, blur: None, shader: None,
+            quad: Self::instance_buffer(device, 1), base, composite, images: Vec::new(), glyphs: Vec::new(), pages: Vec::new(), image_generation: u64::MAX, blur: None, shader: None,
             cache: None, last_used: 0, content_size: [0.0; 2], binding: self.layers.bindings,
             #[cfg(test)]
             outline_rows: self.uber.outlines().map_or(0, wgpu::Texture::height) }
@@ -953,16 +964,38 @@ impl Renderer {
         { self.layers.binds += 1; }
     }
 
+    /// Gives each layer target bind groups for the image and glyph pages its own instances draw
+    /// (`Target::pages`); a batch it draws that binds another page falls back to its base, which
+    /// is all its rects and main-atlas glyphs need.
+    ///
+    /// Each binding is a texture view plus a bind group, which is costly on mobile GPUs. Binding
+    /// every page for every target made the cost targets × pages, paid again whenever an image
+    /// page changed: a map streaming in tiles under dozens of rotated labels (each its own
+    /// target) spent most of every frame here. A rotated label draws no tile, so it binds none.
     pub(super) fn refresh_layer_bindings(&mut self, device: &wgpu::Device) {
+        let generation = self.layers.image_generation;
         for t in self.layers.targets.iter_mut().flatten() {
-            if t.image_generation == self.layers.image_generation { continue; }
-            t.images.clear();
-            t.images.extend(self.images.iter().map(|page| page.as_ref().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, texture, Some(&t.projection)))));
-            t.glyphs.clear();
-            t.glyphs.extend(self.atlas_pages.iter().map(|(texture, _)|
-                Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), texture, texture, Some(&t.projection))));
-            t.image_generation = self.layers.image_generation;
+            if t.image_generation != generation {
+                t.images.clear();
+                t.images.resize_with(self.images.len(), || None);
+                t.glyphs.clear();
+                t.glyphs.resize_with(self.atlas_pages.len(), || None);
+                t.image_generation = generation;
+            }
+            for bind in &t.pages {
+                match *bind {
+                    BatchBind::Image(page) => {
+                        if let (Some(slot @ None), Some(Some((texture, _)))) = (t.images.get_mut(page), self.images.get(page)) {
+                            *slot = Some(Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, texture, Some(&t.projection)));
+                        }
+                    }
+                    BatchBind::Glyph(page) => {
+                        if let (Some(slot @ None), Some((texture, _))) = (t.glyphs.get_mut(page), self.atlas_pages.get(page)) {
+                            *slot = Some(Self::bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), texture, texture, Some(&t.projection)));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -977,6 +1010,17 @@ impl Renderer {
             // prepare_surfaces may precede prepare on the first frame.
             if bounds[2] > 0.0 && bounds[3] > 0.0 { s.target(queue, index, bounds); }
         }
+    }
+}
+
+/// The page an instance samples beyond the main glyph atlas, which every binding carries: an
+/// image's page, or a glyph's extra atlas page.
+fn page_drawn(i: &Instance) -> Option<BatchBind> {
+    match i.kind()? {
+        Kind::Image => Some(BatchBind::Image(i.params[0] as usize)),
+        Kind::Glyph => (i.params[2] as usize).checked_sub(1).map(BatchBind::Glyph),
+        Kind::Rect | Kind::Shadow | Kind::Inset | Kind::Gradient | Kind::Segment | Kind::Triangle
+        | Kind::LayerEnd | Kind::Dashed | Kind::Radial | Kind::Layer | Kind::Effect | Kind::BackdropBlur => None,
     }
 }
 
